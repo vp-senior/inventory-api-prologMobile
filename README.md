@@ -56,6 +56,7 @@ It listens on `http://localhost:5242`.
 
 ```bash
 curl http://localhost:5242/api/inventory/categories
+Invoke-RestMethod http://localhost:5242/api/inventory/categories | ConvertTo-Json -Depth 10
 ```
 
 **The first call takes about 11 seconds.** The upstream API allows 5 requests per 10 seconds and
