@@ -1,6 +1,10 @@
+using Azure.Monitor.OpenTelemetry.AspNetCore;
+using Inventory.Api.Deployment;
 using Inventory.Core;
 using Inventory.Core.Aggregation;
 using Inventory.Infrastructure;
+using OpenTelemetry.Instrumentation.AspNetCore;
+using OpenTelemetry.Resources;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -12,10 +16,43 @@ builder.Services.AddProblemDetails();
 // Business logic: knows nothing about HTTP, depends only on IInventoryRecordSource.
 builder.Services.AddSingleton<InventoryAggregator>();
 builder.Services.AddSingleton<InventoryReportService>();
+builder.Services.AddSingleton<CategoryNormalizer>();
+builder.Services.AddSingleton<CategoryNormalizationService>();
 
 // Upstream access: HTTP client, resilience, paging, verification and caching behind IInventoryRecordSource.
 // Its options are validated at startup, so a missing API key stops the application here.
 builder.Services.AddInventoryInfrastructure(builder.Configuration);
+
+// Which build is running in which slot: served at /api/deployment and stamped on all telemetry.
+var deployment = DeploymentInfo.From(builder.Configuration, builder.Environment, typeof(Program).Assembly);
+builder.Services.AddSingleton(deployment);
+
+// Telemetry goes to Application Insights only where a connection string is configured (App Service
+// sets it). Locally and in tests there is none, so nothing is sent anywhere.
+if (!string.IsNullOrWhiteSpace(builder.Configuration["APPLICATIONINSIGHTS_CONNECTION_STRING"]))
+{
+    builder.Services.AddOpenTelemetry()
+        .UseAzureMonitor()
+        .ConfigureResource(resource => resource
+            .AddService(serviceName: "inventory-api", serviceVersion: deployment.Version)
+            .AddAttributes(
+            [
+                new KeyValuePair<string, object>("deployment.slot", deployment.Slot),
+                new KeyValuePair<string, object>("deployment.environment", deployment.Environment),
+            ]));
+
+    // App Service probes /healthz every minute; those requests would only bury the real ones.
+    builder.Services.Configure<AspNetCoreTraceInstrumentationOptions>(options =>
+        options.Filter = context => !context.Request.Path.StartsWithSegments("/healthz", StringComparison.OrdinalIgnoreCase));
+}
+
+// Liveness only: it does not call the upstream, so a slot is not judged unhealthy for someone else's outage.
+builder.Services.AddHealthChecks();
+
+// The browser front end is served from another origin. Only the origins listed in configuration
+// may read responses, and only with GET: this API has nothing else.
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy.WithOrigins(allowedOrigins).WithMethods("GET")));
 
 var app = builder.Build();
 
@@ -26,6 +63,9 @@ app.UseExceptionHandler();
 // Gives bodiless error responses (such as a 404 for an unknown route) a problem body too.
 app.UseStatusCodePages();
 
+app.UseCors();
+
+app.MapHealthChecks("/healthz");
 app.MapControllers();
 
 app.Run();

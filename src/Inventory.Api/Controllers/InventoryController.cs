@@ -6,7 +6,7 @@ namespace Inventory.Api.Controllers;
 
 [ApiController]
 [Route("api/inventory")]
-public sealed class InventoryController(InventoryReportService reports) : ControllerBase
+public sealed class InventoryController(InventoryReportService reports, CategoryNormalizationService normalization) : ControllerBase
 {
     /// <summary>
     /// Inventory aggregated by category: total value, available record count, most recently
@@ -29,6 +29,25 @@ public sealed class InventoryController(InventoryReportService reports) : Contro
 
         return report.IsSuccess
             ? Ok(InventoryCategoriesResponse.From(report.Value))
+            : this.ToProblem(report.Failure);
+    }
+
+    /// <summary>
+    /// How the raw category spellings in the source map to the canonical categories of the report,
+    /// with a record count for each spelling. Records without stock are included, so a category the
+    /// report omits for having no stock still appears here.
+    /// </summary>
+    [HttpGet("normalization")]
+    [ProducesResponseType<CategoryNormalizationResponse>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status502BadGateway, "application/problem+json")]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable, "application/problem+json")]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status504GatewayTimeout, "application/problem+json")]
+    public async Task<IActionResult> GetNormalization(CancellationToken cancellationToken)
+    {
+        var report = await normalization.GetNormalizationAsync(cancellationToken);
+
+        return report.IsSuccess
+            ? Ok(CategoryNormalizationResponse.From(report.Value))
             : this.ToProblem(report.Failure);
     }
 }

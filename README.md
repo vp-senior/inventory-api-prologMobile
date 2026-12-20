@@ -71,7 +71,7 @@ is then cached for 5 minutes and later calls answer in milliseconds.
 dotnet test
 ```
 
-159 tests, about ten seconds. None of them use the network or need the API key.
+183 tests, about ten seconds. None of them use the network or need the API key.
 
 ## The endpoint
 
@@ -159,6 +159,59 @@ Example:
   "traceId": "00-5f0c1e…-00"
 }
 ```
+
+## Other endpoints
+
+```
+GET /api/inventory/normalization   how raw category spellings map to canonical categories
+GET /api/deployment                which build is running, in which App Service slot
+GET /healthz                       liveness probe for App Service
+```
+
+**`/api/inventory/normalization`** shows the evidence behind decision 2. For each canonical category
+it lists every distinct raw spelling the upstream used, with a record count, and the totals
+`rawSpellingCount` and `canonicalCategoryCount`. It reads the same cached, verified snapshot as
+`/categories`, so the two always agree and it fails the same way when the data can't be verified.
+Records without stock are included, so Discontinued shows up here even though `/categories` leaves it
+out. On the real dataset that gives 36 spellings of 6 categories, and the report shows 5.
+
+```json
+{
+  "retrievedAt": "2026-11-23T09:30:00Z",
+  "totalRecords": 157,
+  "rawSpellingCount": 36,
+  "canonicalCategoryCount": 6,
+  "categories": [
+    {
+      "category": "Electronics",
+      "recordCount": 31,
+      "spellings": [ { "spelling": " Electronics", "recordCount": 4 }, { "spelling": "ELECTRONICS", "recordCount": 6 } ]
+    }
+  ]
+}
+```
+
+(Shortened; the counts in this example are only illustrative.)
+
+**`/api/deployment`** returns `slot`, `version`, `commit` and `environment`. The version and commit
+are stamped into the assembly at build time, so they move with the code when App Service swaps
+slots. `slot` comes from the `Deployment__Slot` app setting, which is marked slot-sticky, so it stays
+with the slot. After a swap, production reports the version staging reported before. Without the
+setting the slot is `local`.
+
+**`/healthz`** answers `Healthy` without calling the upstream, so a slot isn't judged unhealthy for
+the upstream's outage.
+
+## Hosting
+
+- **Telemetry.** When `APPLICATIONINSIGHTS_CONNECTION_STRING` is set, the Azure Monitor OpenTelemetry
+  distro sends requests, upstream HTTP calls (as dependencies), logs and exceptions to Application
+  Insights. Each item is tagged with the build version and the `deployment.slot`, and `/healthz`
+  probes are filtered out. Without the setting, locally and in tests, nothing is sent.
+- **CORS.** Only origins listed under `Cors:AllowedOrigins` can read responses, and only with GET.
+  Development allows `http://localhost:3000` for the front end.
+- **Secrets.** On App Service, `InventoryApi__ApiKey` is a Key Vault reference resolved through the
+  app's managed identity, so the key is in neither the repository nor the app settings.
 
 ## Architecture
 
