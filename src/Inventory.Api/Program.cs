@@ -42,8 +42,13 @@ if (!string.IsNullOrWhiteSpace(builder.Configuration["APPLICATIONINSIGHTS_CONNEC
             ]));
 
     // App Service probes /healthz every minute; those requests would only bury the real ones.
+    // The exporter doesn't copy resource attributes onto requests, so each request carries the slot
+    // itself and shows up as customDimensions["deployment.slot"].
     builder.Services.Configure<AspNetCoreTraceInstrumentationOptions>(options =>
-        options.Filter = context => !context.Request.Path.StartsWithSegments("/healthz", StringComparison.OrdinalIgnoreCase));
+    {
+        options.Filter = context => !context.Request.Path.StartsWithSegments("/healthz", StringComparison.OrdinalIgnoreCase);
+        options.EnrichWithHttpRequest = (activity, _) => activity.SetTag("deployment.slot", deployment.Slot);
+    });
 }
 
 // Liveness only: it does not call the upstream, so a slot is not judged unhealthy for someone else's outage.

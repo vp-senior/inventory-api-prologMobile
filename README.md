@@ -206,8 +206,8 @@ the upstream's outage.
 
 - **Telemetry.** When `APPLICATIONINSIGHTS_CONNECTION_STRING` is set, the Azure Monitor OpenTelemetry
   distro sends requests, upstream HTTP calls (as dependencies), logs and exceptions to Application
-  Insights. Each item is tagged with the build version and the `deployment.slot`, and `/healthz`
-  probes are filtered out. Without the setting, locally and in tests, nothing is sent.
+  Insights. Each request is tagged with the build version (`application_Version`) and the slot
+  (`customDimensions["deployment.slot"]`), and `/healthz` probes are filtered out. Without the setting, locally and in tests, nothing is sent.
 - **CORS.** Only origins listed under `Cors:AllowedOrigins` can read responses, and only with GET.
   Development allows `http://localhost:3000` for the front end.
 - **Secrets.** On App Service, `InventoryApi__ApiKey` is a Key Vault reference resolved through the
