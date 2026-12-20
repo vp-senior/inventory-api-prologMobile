@@ -1,0 +1,128 @@
+name: Deploy
+
+# main -> build and test -> deploy to the staging slot -> validate staging -> swap into production
+# -> validate production, and swap back automatically if that fails.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time; a newer push waits rather than cancelling a swap halfway.
+concurrency:
+  group: deploy-api
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: rg-inventory-demo
+  WEBAPP_NAME: inventory-api-7f03
+  STAGING_URL: https://inventory-api-7f03-staging.azurewebsites.net
+  PRODUCTION_URL: https://inventory-api-7f03.azurewebsites.net
+
+jobs:
+  build:
+    name: Build, test, package
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # Every run gets its own version, which /api/deployment reports, so the swap can be seen.
+      - id: version
+        run: echo "version=1.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build --no-restore --configuration Release -p:Version=${{ steps.version.outputs.version }}
+
+      - name: Test
+        run: dotnet test --no-build --configuration Release
+
+      - name: Publish
+        run: dotnet publish src/Inventory.Api --no-build --configuration Release -p:Version=${{ steps.version.outputs.version }} --output publish
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inventory-api
+          path: publish
+          if-no-files-found: error
+
+  deploy-staging:
+    name: Deploy to staging slot
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ env.STAGING_URL }}/api/deployment
+    permissions:
+      contents: read
+      id-token: write # OIDC: GitHub proves who it is to Azure; no Azure password is stored anywhere
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: inventory-api
+          path: publish
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy package to staging
+        run: |
+          (cd publish && zip -qr ../inventory-api.zip .)
+          az webapp deploy --resource-group "$RESOURCE_GROUP" --name "$WEBAPP_NAME" --slot staging \
+            --src-path inventory-api.zip --type zip --restart true
+
+      - name: Validate staging
+        run: bash .github/scripts/smoke-test.sh "$STAGING_URL" staging "${{ needs.build.outputs.version }}" --with-upstream
+
+  swap-to-production:
+    name: Swap staging into production
+    needs: [build, deploy-staging]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ env.PRODUCTION_URL }}/api/deployment
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # App Service warms staging up on /healthz (WEBSITE_SWAP_WARMUP_PING_PATH) before it switches traffic.
+      - name: Swap
+        id: swap
+        run: az webapp deployment slot swap --resource-group "$RESOURCE_GROUP" --name "$WEBAPP_NAME" --slot staging --target-slot production
+
+      - name: Validate production
+        run: bash .github/scripts/smoke-test.sh "$PRODUCTION_URL" production "${{ needs.build.outputs.version }}"
+
+      # The previous release is now in the staging slot, so swapping again is the rollback.
+      - name: Roll back
+        if: failure() && steps.swap.outcome == 'success'
+        run: |
+          echo "::warning::Production validation failed; swapping the previous release back."
+          az webapp deployment slot swap --resource-group "$RESOURCE_GROUP" --name "$WEBAPP_NAME" --slot staging --target-slot production

@@ -213,6 +213,23 @@ the upstream's outage.
 - **Secrets.** On App Service, `InventoryApi__ApiKey` is a Key Vault reference resolved through the
   app's managed identity, so the key is in neither the repository nor the app settings.
 
+## Deployment
+
+`.github/workflows/deploy.yml` runs on every push to `main`:
+
+1. **Build, test, package.** The build is stamped `1.0.<run number>`, the same Release build CI runs.
+2. **Deploy to the staging slot**, then validate it with `.github/scripts/smoke-test.sh`. The script
+   checks that `/healthz` answers, that `/api/deployment` reports `staging` with the new version, and
+   that `/api/inventory/categories` answers 200. That last check proves the Key Vault reference
+   resolved and the upstream accepted the key.
+3. **Swap staging into production.** App Service warms the slot up on `/healthz` before it switches
+   traffic. The workflow then checks that production reports the new version. If that fails, it
+   swaps again, which puts the previous release back.
+
+GitHub signs in to Azure with OIDC (federated credentials for the `staging` and `production`
+environments), so no Azure password is stored in GitHub. The non-secret IDs are repository
+variables: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID`.
+
 ## Architecture
 
 Three projects, with dependencies pointing one way: `Api → Infrastructure → Core`.
