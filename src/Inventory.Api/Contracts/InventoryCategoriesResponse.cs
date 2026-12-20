@@ -25,7 +25,7 @@ public sealed record InventoryCategoriesResponse(SummaryResponse Summary, IReadO
 }
 
 /// <summary>Figures that let a caller reconcile the categories against the source dataset.</summary>
-/// <param name="RetrievedAt">When the underlying data was read from the Inventory API (UTC). Results are cached briefly.</param>
+/// <param name="RetrievedAt">When the underlying data was read from the Inventory API (UTC). A dataset is reused for 5 minutes and, while a newer one is being collected, served for up to 24 hours; this says how old it is.</param>
 /// <param name="TotalRecords">Records in the source dataset.</param>
 /// <param name="AvailableRecords">Records with stock on hand; the sum of every category's availableRecordCount.</param>
 /// <param name="ExcludedRecords">Records left out because their quantity is zero.</param>

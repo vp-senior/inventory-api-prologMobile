@@ -54,6 +54,15 @@ public class InventoryApiOptionsValidatorTests
     }
 
     [Fact]
+    public void A_negative_staleness_limit_is_rejected()
+    {
+        var options = Valid();
+        options.MaxStaleness = TimeSpan.FromMinutes(-1);
+
+        Assert.Contains("InventoryApi:MaxStaleness", _validator.Validate(null, options).FailureMessage);
+    }
+
+    [Fact]
     public void Every_problem_is_reported_at_once()
     {
         var options = new InventoryApiOptions { PageSize = 0, AttemptTimeout = TimeSpan.Zero, MaxRetryAttempts = 0 };

@@ -17,7 +17,7 @@ a failure the assignment says must be assumed possible even though it was not se
 | 6 | **21 of the 157 records have `quantity` 0.** One category, Discontinued, has 7 records and all of them are 0. | Full dataset. | Excluded as the assignment requires. Discontinued therefore does not appear in the result at all. |
 | 7 | Invalid parameters give `400` with a problem body: `page` below 1 or not a number, `pageSize` outside 1 to 25. | `page=0`, `page=-1`, `page=abc`, `pageSize=0`, `pageSize=26`. | Never sent (page size is validated at startup). A 400 is not retried. |
 | 8 | No API key gives `401`. | One request without the header. | Not retried. Reported to the caller as 502, and logged as a configuration problem. |
-| 9 | The dataset is static, as documented: four passes returned byte-identical records. | Same passes. | A verified dataset is cached for five minutes. |
+| 9 | The dataset is static, as documented: four passes returned byte-identical records. | Same passes. | A verified dataset is fresh for five minutes, then served while a new one is collected in the background (up to 24 hours), and shared between instances through Redis. |
 
 ## Looked for and not seen
 

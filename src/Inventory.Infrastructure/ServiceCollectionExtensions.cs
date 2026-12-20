@@ -57,8 +57,25 @@ public static class ServiceCollectionExtensions
         // and the cache must outlive individual requests.
         services.AddSingleton<IInventoryApiClient, InventoryApiClient>();
         services.AddSingleton<PagedInventoryRecordSource>();
+
+        // The shared snapshot lives in Redis when an endpoint is configured (on Azure); otherwise each
+        // process keeps its own.
+        var redis = configuration.GetSection(RedisCacheOptions.SectionName);
+        services.AddOptions<RedisCacheOptions>().Bind(redis).ValidateOnStart();
+        services.AddSingleton<IValidateOptions<RedisCacheOptions>, RedisCacheOptionsValidator>();
+        if (string.IsNullOrWhiteSpace(redis[nameof(RedisCacheOptions.Endpoint)]))
+        {
+            services.AddSingleton<ISnapshotStore, NoSharedSnapshotStore>();
+        }
+        else
+        {
+            services.AddSingleton<IRedisDatabaseSource, RedisConnection>();
+            services.AddSingleton<ISnapshotStore, RedisSnapshotStore>();
+        }
+
         services.AddSingleton<IInventoryRecordSource>(serviceProvider => new CachedInventoryRecordSource(
             inner: serviceProvider.GetRequiredService<PagedInventoryRecordSource>(),
+            serviceProvider.GetRequiredService<ISnapshotStore>(),
             serviceProvider.GetRequiredService<IOptions<InventoryApiOptions>>(),
             serviceProvider.GetRequiredService<TimeProvider>(),
             serviceProvider.GetRequiredService<ILogger<CachedInventoryRecordSource>>()));

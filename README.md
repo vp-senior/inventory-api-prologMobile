@@ -63,7 +63,9 @@ Invoke-RestMethod http://localhost:5242/api/inventory/categories | ConvertTo-Jso
 
 **The first call takes about 11 seconds.** The upstream API allows 5 requests per 10 seconds and
 a complete read needs 8, so the service has to wait for the second window. The verified dataset
-is then cached for 5 minutes and later calls answer in milliseconds.
+is then fresh for 5 minutes, and after that it is still served at once while a new one is collected
+in the background, so only a caller with no dataset anywhere waits. On Azure the dataset is shared
+through Redis, so a restart, a new instance or a swapped-in slot doesn't wait either.
 
 ### 4. Run the tests
 
@@ -71,7 +73,7 @@ is then cached for 5 minutes and later calls answer in milliseconds.
 dotnet test
 ```
 
-190 tests, about ten seconds. None of them use the network or need the API key.
+231 tests, about ten seconds. None of them use the network or need the API key.
 
 ## The endpoint
 
@@ -235,6 +237,16 @@ after a release is answered from the cache instead of waiting about 11 seconds.
   telemetry joins the API's server-side trace. Development allows `http://localhost:3000`.
 - **Secrets.** On App Service, `InventoryApi__ApiKey` is a Key Vault reference resolved through the
   app's managed identity, so the key is in neither the repository nor the app settings.
+- **Shared cache.** When `Redis__Endpoint` (host:port) is set, the verified dataset is shared through
+  Azure Managed Redis. The service signs in with the same managed identity (Entra ID; the database
+  has access keys turned off), so there is no Redis password anywhere. Both slots use the same
+  database, which is how a slot that is swapped in already has the data. Without the setting, locally
+  and in tests, each process keeps its own copy. Redis being down costs speed, never correctness:
+  every Redis failure is logged and treated as "nothing stored", and the service falls back to the
+  upstream. While the connection is down Redis counts as absent, so calls don't wait for its
+  timeouts, and after a failed attempt to open it the service waits `Redis:ReconnectDelay` (30 s)
+  before trying again. A malformed `Redis` section stops the app at startup, like a bad `InventoryApi`
+  section.
 
 ## Deployment
 
@@ -264,7 +276,7 @@ Inventory.Api             Controller, JSON contracts, failure → status code ma
 Inventory.Infrastructure  Everything about the upstream API
   Http/                     InventoryApiClient, the resilience pipeline
   Paging/                   Page validation, record mapping, PagedInventoryRecordSource
-  Caching/                  CachedInventoryRecordSource
+  Caching/                  CachedInventoryRecordSource, the shared snapshot store (Redis)
 Inventory.Core            Business rules: InventoryAggregator, CategoryName,
                           IInventoryRecordSource, Result<T>
 ```
@@ -283,7 +295,8 @@ is therefore enforced by the compiler rather than by convention.
 2. `PagedInventoryRecordSource` walks the pages and decides whether the result can be trusted.
    It knows nothing about status codes.
 3. `CachedInventoryRecordSource` wraps it so that collection happens once at a time and the
-   result is reused.
+   result is reused, here and, through `ISnapshotStore` (`RedisSnapshotStore`), by every other
+   instance and slot.
 
 The split between 1 and 2 follows the two different ways the upstream can fail: a request can
 fail (handled by retrying the request), or it can succeed and still be wrong (handled by
@@ -404,10 +417,22 @@ Places where the assignment left a choice open, and what I chose.
    rate-limited calls. Parallel requests would gain nothing against a limit of 5 per 10 seconds
    and would make logs harder to follow.
 
-10. **Results are cached for 5 minutes, and concurrent callers share one collection.** The
-    dataset is documented as static, so caching is safe; 5 minutes rather than forever in case
-    that stops being true. Failures are never cached. Without sharing, ten simultaneous callers
-    would start ten collections competing for the same 5 requests per 10 seconds.
+10. **Results are fresh for 5 minutes, served stale-while-revalidate for up to 24 hours, shared
+    through Redis, and concurrent callers share one collection.** The dataset is documented as
+    static, so caching is safe; 5 minutes rather than forever in case that stops being true. After
+    5 minutes the previous dataset is still served (`InventoryApi:MaxStaleness`, 24 h) while a new
+    one is collected in the background, so callers stop paying the 11 seconds. Serving an older
+    dataset is not serving a partial one: every dataset served passed the full verification when
+    it was collected, and `retrievedAt` says how old it is. Failures are never cached, and a failed
+    refresh leaves the last good dataset in place. Only one process refreshes at a time: it claims
+    the refresh in Redis first (a lock key that expires after `SnapshotTimeout` plus 30 s, longer than any refresh), so instances don't
+    compete for the same 5 requests per 10 seconds; if Redis can't be reached, the claim is granted,
+    since refreshing twice is better than not refreshing. Without sharing, ten simultaneous callers
+    would start ten collections. The stored form has a schema version in its key, so a release that
+    changes it doesn't misread the other slot's data; the version must also be bumped when the
+    verification rules change, so a release doesn't serve what an older release accepted. A stored
+    value is not verified again (only this service writes it, after verification), but one that is
+    damaged, has duplicate ids, or is dated in the future is ignored.
 
 11. **No circuit breaker.** The cache and the shared collection already bound the load this
     service can put on the upstream to one collection at a time, which is the main thing a
@@ -432,15 +457,17 @@ Places where the assignment left a choice open, and what I chose.
 
 **Limitations I know about**
 
-- **The first call is slow (about 11 s)**, and so is the first call after the cache expires. The
-  caller waits for the whole collection. Warming the cache at startup, or serving the previous
-  dataset while refreshing in the background, would remove the wait. I stopped short of that.
-- **The cache is in memory and per process.** Two instances would each collect separately and
-  share one upstream rate limit without knowing about each other. A real deployment would need a
-  shared cache (Redis) and probably a shared limiter.
-- **When the upstream is down, every call pays for the retries** (a few seconds) before getting
-  its 503, because failures are not cached. Callers arriving at the same time share one attempt;
-  callers arriving one after another do not.
+- **The very first call is slow (about 11 s)**: when there is no dataset in this process or in
+  Redis, or the newest is older than `MaxStaleness`, the caller waits for the whole collection.
+  On Azure this happens once, not after every restart, release or cache expiry.
+- **Callers can get data up to 24 hours old** while the upstream is down, or for one request after
+  a long idle period. That is the price of never waiting; `retrievedAt` shows it, and
+  `MaxStaleness: 0` turns it off.
+- **The rate limiter is still per process.** The refresh claim keeps instances from collecting at
+  the same time, but a caller who has to wait (no usable dataset) collects without a claim.
+- **When the upstream is down and there is no usable dataset, every call pays for the retries**
+  (a few seconds) before getting its 503, because failures are not cached. Callers arriving at the
+  same time share one attempt; callers arriving one after another do not.
 - **Strictness has a price.** One record with a missing name fails the entire response. That is
   the trade-off in decision 6. If the business would rather have figures with a warning, the
   change is contained: collect problem records in `PageValidator` instead of failing, and add a

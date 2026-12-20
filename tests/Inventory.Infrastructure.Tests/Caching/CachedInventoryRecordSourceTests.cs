@@ -28,10 +28,10 @@ public class CachedInventoryRecordSourceTests
     }
 
     [Fact]
-    public async Task Collects_again_once_the_cached_dataset_has_expired()
+    public async Task Collects_again_while_the_caller_waits_once_expired_if_stale_datasets_may_not_be_served()
     {
         var inner = new StubSource(_ => Task.FromResult(Snapshot()));
-        var source = CreateSource(inner, cacheDuration: TimeSpan.FromMinutes(5));
+        var source = CreateSource(inner, cacheDuration: TimeSpan.FromMinutes(5), maxStaleness: TimeSpan.Zero);
 
         await source.GetSnapshotAsync(CancellationToken.None);
         _time.Advance(TimeSpan.FromMinutes(5));
@@ -155,17 +155,222 @@ public class CachedInventoryRecordSourceTests
         Assert.True(second.IsSuccess);
     }
 
+    [Fact]
+    public async Task Starts_from_a_fresh_dataset_in_the_shared_store_without_reading_the_upstream()
+    {
+        var store = new FakeSnapshotStore { Stored = Dataset(age: TimeSpan.FromMinutes(1)) };
+        var inner = new StubSource(_ => Task.FromResult(Snapshot()));
+        var source = CreateSource(inner, store: store);
+
+        var result = await source.GetSnapshotAsync(CancellationToken.None);
+
+        Assert.Same(store.Stored, result.Value);
+        Assert.Equal(0, inner.Calls);
+    }
+
+    [Fact]
+    public async Task Shares_a_collected_dataset_through_the_store_for_as_long_as_it_may_be_served()
+    {
+        var store = new FakeSnapshotStore();
+        var inner = new StubSource(_ => Task.FromResult(Snapshot()));
+        var source = CreateSource(inner, store: store, maxStaleness: TimeSpan.FromHours(24));
+
+        var result = await source.GetSnapshotAsync(CancellationToken.None);
+
+        Assert.Same(result.Value, store.Stored);
+        Assert.Equal(TimeSpan.FromHours(24), store.StoredFor);
+    }
+
+    [Fact]
+    public async Task Does_not_ask_the_shared_store_again_while_its_own_copy_is_fresh()
+    {
+        var store = new FakeSnapshotStore();
+        var source = CreateSource(new StubSource(_ => Task.FromResult(Snapshot())), store: store);
+
+        await source.GetSnapshotAsync(CancellationToken.None);
+        _time.Advance(TimeSpan.FromMinutes(4));
+        await source.GetSnapshotAsync(CancellationToken.None);
+
+        Assert.Equal(1, store.Reads);
+    }
+
+    [Fact]
+    public async Task Serves_an_expired_dataset_at_once_and_refreshes_it_in_the_background()
+    {
+        var stale = Dataset(age: TimeSpan.FromMinutes(10));
+        var store = new FakeSnapshotStore { Stored = stale };
+        var release = new TaskCompletionSource<Result<InventorySnapshot>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new StubSource(_ => release.Task);
+        var source = CreateSource(inner, store: store);
+
+        var first = await source.GetSnapshotAsync(CancellationToken.None);
+        await inner.Started;
+        var fresh = Dataset(age: TimeSpan.Zero);
+        release.SetResult(fresh);
+        await source.BackgroundRefreshIdle;
+        var second = await source.GetSnapshotAsync(CancellationToken.None);
+
+        Assert.Same(stale, first.Value);
+        Assert.Same(fresh, second.Value);
+        Assert.Same(fresh, store.Stored);
+        Assert.Equal(1, inner.Calls);
+    }
+
+    [Fact]
+    public async Task Callers_during_a_background_refresh_get_the_current_dataset_without_starting_another()
+    {
+        var stale = Dataset(age: TimeSpan.FromMinutes(10));
+        var release = new TaskCompletionSource<Result<InventorySnapshot>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new StubSource(_ => release.Task);
+        var source = CreateSource(inner, store: new FakeSnapshotStore { Stored = stale });
+
+        await source.GetSnapshotAsync(CancellationToken.None);
+        await inner.Started;
+        var during = await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => source.GetSnapshotAsync(CancellationToken.None)));
+        release.SetResult(Snapshot());
+        await source.BackgroundRefreshIdle;
+
+        Assert.All(during, result => Assert.Same(stale, result.Value));
+        Assert.Equal(1, inner.Calls);
+    }
+
+    [Fact]
+    public async Task Waits_for_the_upstream_when_the_only_dataset_is_older_than_the_staleness_limit()
+    {
+        var tooOld = Dataset(age: TimeSpan.FromHours(25));
+        var inner = new StubSource(_ => Task.FromResult(Snapshot()));
+        var source = CreateSource(inner, store: new FakeSnapshotStore { Stored = tooOld }, maxStaleness: TimeSpan.FromHours(24));
+
+        var result = await source.GetSnapshotAsync(CancellationToken.None);
+
+        Assert.NotSame(tooOld, result.Value);
+        Assert.Equal(1, inner.Calls);
+    }
+
+    [Fact]
+    public async Task Leaves_the_refresh_to_the_instance_that_claimed_it()
+    {
+        var stale = Dataset(age: TimeSpan.FromMinutes(10));
+        var store = new FakeSnapshotStore { Stored = stale, GrantClaims = false };
+        var inner = new StubSource(_ => Task.FromResult(Snapshot()));
+        var source = CreateSource(inner, store: store);
+
+        var result = await source.GetSnapshotAsync(CancellationToken.None);
+        await source.BackgroundRefreshIdle;
+
+        Assert.Same(stale, result.Value);
+        Assert.Equal(1, store.ClaimAttempts);
+        Assert.Equal(0, inner.Calls);
+    }
+
+    [Fact]
+    public async Task Releases_its_refresh_claim_when_the_refresh_is_done()
+    {
+        var store = new FakeSnapshotStore { Stored = Dataset(age: TimeSpan.FromMinutes(10)) };
+        var source = CreateSource(new StubSource(_ => Task.FromResult(Snapshot())), store: store);
+
+        await source.GetSnapshotAsync(CancellationToken.None);
+        await source.BackgroundRefreshIdle;
+
+        Assert.Equal(1, store.ClaimsReleased);
+    }
+
+    [Fact]
+    public async Task Keeps_serving_the_last_good_dataset_when_a_background_refresh_fails()
+    {
+        var stale = Dataset(age: TimeSpan.FromMinutes(10));
+        var store = new FakeSnapshotStore { Stored = stale };
+        var inner = new StubSource(_ => Task.FromResult<Result<InventorySnapshot>>(Down));
+        var source = CreateSource(inner, store: store);
+
+        await source.GetSnapshotAsync(CancellationToken.None);
+        await source.BackgroundRefreshIdle;
+        store.Stored = null; // only this process's own copy is left
+        var afterFailure = await source.GetSnapshotAsync(CancellationToken.None);
+        await source.BackgroundRefreshIdle;
+
+        Assert.True(inner.Calls >= 1);
+        Assert.Same(stale, afterFailure.Value);
+    }
+
+    [Fact]
+    public async Task Prefers_its_own_newer_dataset_over_an_older_one_in_the_store()
+    {
+        var store = new FakeSnapshotStore();
+        var release = new TaskCompletionSource<Result<InventorySnapshot>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var inner = new StubSource(_ => ++calls == 1 ? Task.FromResult(Snapshot()) : release.Task);
+        var source = CreateSource(inner, store: store);
+
+        var own = await source.GetSnapshotAsync(CancellationToken.None);
+        _time.Advance(TimeSpan.FromMinutes(6));
+        store.Stored = Dataset(age: TimeSpan.FromMinutes(20));
+        var result = await source.GetSnapshotAsync(CancellationToken.None);
+        release.SetResult(Snapshot());
+        await source.BackgroundRefreshIdle;
+
+        Assert.Same(own.Value, result.Value);
+    }
+
+    [Fact]
+    public async Task Ignores_a_shared_dataset_dated_in_the_future()
+    {
+        var future = Dataset(age: TimeSpan.FromHours(-1));
+        var inner = new StubSource(_ => Task.FromResult(Snapshot()));
+        var source = CreateSource(inner, store: new FakeSnapshotStore { Stored = future });
+
+        var result = await source.GetSnapshotAsync(CancellationToken.None);
+
+        Assert.NotSame(future, result.Value);
+        Assert.Equal(1, inner.Calls);
+    }
+
+    [Fact]
+    public async Task Claims_the_refresh_for_longer_than_a_collection_may_take()
+    {
+        var store = new FakeSnapshotStore { Stored = Dataset(age: TimeSpan.FromMinutes(10)) };
+        var source = CreateSource(new StubSource(_ => Task.FromResult(Snapshot())), snapshotTimeout: TimeSpan.FromSeconds(90), store: store);
+
+        await source.GetSnapshotAsync(CancellationToken.None);
+        await source.BackgroundRefreshIdle;
+
+        Assert.True(store.ClaimDuration > TimeSpan.FromSeconds(90), "claimed for " + store.ClaimDuration);
+    }
+
+    [Fact]
+    public async Task Keeps_serving_when_a_background_refresh_throws_unexpectedly()
+    {
+        var stale = Dataset(age: TimeSpan.FromMinutes(10));
+        var inner = new StubSource(_ => throw new InvalidOperationException("bug"));
+        var source = CreateSource(inner, store: new FakeSnapshotStore { Stored = stale });
+
+        var first = await source.GetSnapshotAsync(CancellationToken.None);
+        await source.BackgroundRefreshIdle;
+
+        Assert.Same(stale, first.Value);
+        Assert.Equal(1, inner.Calls);
+    }
+
     private CachedInventoryRecordSource CreateSource(
-        IInventoryRecordSource inner, TimeSpan? cacheDuration = null, TimeSpan? snapshotTimeout = null) =>
+        IInventoryRecordSource inner,
+        TimeSpan? cacheDuration = null,
+        TimeSpan? snapshotTimeout = null,
+        TimeSpan? maxStaleness = null,
+        FakeSnapshotStore? store = null) =>
         new(
             inner,
+            store ?? new FakeSnapshotStore(),
             Options.Create(new InventoryApiOptions
             {
                 CacheDuration = cacheDuration ?? TimeSpan.FromMinutes(5),
                 SnapshotTimeout = snapshotTimeout ?? TimeSpan.FromSeconds(90),
+                MaxStaleness = maxStaleness ?? TimeSpan.FromHours(24),
             }),
             _time,
             NullLogger<CachedInventoryRecordSource>.Instance);
+
+    private InventorySnapshot Dataset(TimeSpan age) =>
+        new([new InventoryRecord(1, "Item 1", "Toys", 1m, 1, _time.GetUtcNow())], _time.GetUtcNow() - age);
 
     private Result<InventorySnapshot> Snapshot() =>
         new InventorySnapshot([new InventoryRecord(1, "Item 1", "Toys", 1m, 1, _time.GetUtcNow())], _time.GetUtcNow());

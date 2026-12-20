@@ -63,6 +63,11 @@ internal sealed class InventoryApiOptionsValidator : IValidateOptions<InventoryA
             errors.Add("InventoryApi:CacheDuration must not be negative.");
         }
 
+        if (options.MaxStaleness < TimeSpan.Zero)
+        {
+            errors.Add("InventoryApi:MaxStaleness must not be negative.");
+        }
+
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
 
         void RequirePositive(TimeSpan value, string setting)

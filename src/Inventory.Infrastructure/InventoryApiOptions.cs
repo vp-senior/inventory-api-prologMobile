@@ -50,6 +50,14 @@ public sealed class InventoryApiOptions
     /// <summary>Time allowed to collect and verify the whole dataset.</summary>
     public TimeSpan SnapshotTimeout { get; set; } = TimeSpan.FromSeconds(90);
 
-    /// <summary>How long a verified dataset is reused. Zero disables caching.</summary>
+    /// <summary>How long a verified dataset counts as fresh and is reused as it is. Zero disables caching.</summary>
     public TimeSpan CacheDuration { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// How old a verified dataset may be and still be served while a fresh one is collected in the
+    /// background, so a caller never waits for the upstream once any dataset exists. The response's
+    /// retrievedAt says how old it is. Zero turns this off: an expired dataset is then collected again
+    /// while the caller waits.
+    /// </summary>
+    public TimeSpan MaxStaleness { get; set; } = TimeSpan.FromHours(24);
 }
