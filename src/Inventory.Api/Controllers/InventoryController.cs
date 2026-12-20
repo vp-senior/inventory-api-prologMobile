@@ -12,14 +12,20 @@ public sealed class InventoryController(InventoryReportService reports) : Contro
     /// Inventory aggregated by category: total value, available record count, most recently
     /// updated record, and the records those figures were computed from.
     /// </summary>
+    /// <param name="category">
+    /// Optional. Only this category, matched without regard to case or spacing
+    /// (<c>?category=electronics</c>). Omitted or blank means every category. A category with no
+    /// stock, or one that does not exist, gives an empty list rather than an error.
+    /// </param>
+    /// <param name="cancellationToken">Cancelled when the caller disconnects.</param>
     [HttpGet("categories")]
     [ProducesResponseType<InventoryCategoriesResponse>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status502BadGateway, "application/problem+json")]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status503ServiceUnavailable, "application/problem+json")]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status504GatewayTimeout, "application/problem+json")]
-    public async Task<IActionResult> GetCategories(CancellationToken cancellationToken)
+    public async Task<IActionResult> GetCategories([FromQuery] string? category, CancellationToken cancellationToken)
     {
-        var report = await reports.GetReportAsync(cancellationToken);
+        var report = await reports.GetReportAsync(category, cancellationToken);
 
         return report.IsSuccess
             ? Ok(InventoryCategoriesResponse.From(report.Value))

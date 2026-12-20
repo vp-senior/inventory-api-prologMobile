@@ -6,6 +6,7 @@ result from one endpoint:
 
 ```
 GET /api/inventory/categories
+GET /api/inventory/categories?category=electronics
 ```
 
 Contents: [Setup and run](#setup-and-run) · [The endpoint](#the-endpoint) ·
@@ -56,6 +57,7 @@ It listens on `http://localhost:5242`.
 
 ```bash
 curl http://localhost:5242/api/inventory/categories
+curl "http://localhost:5242/api/inventory/categories?category=electronics"
 Invoke-RestMethod http://localhost:5242/api/inventory/categories | ConvertTo-Json -Depth 10
 ```
 
@@ -69,7 +71,7 @@ is then cached for 5 minutes and later calls answer in milliseconds.
 dotnet test
 ```
 
-145 tests, about ten seconds. None of them use the network or need the API key.
+159 tests, about ten seconds. None of them use the network or need the API key.
 
 ## The endpoint
 
@@ -109,6 +111,19 @@ dotnet test
 ```
 
 (`items` is shortened here; the real response lists all 25.)
+
+**Filtering by category.** `?category=<name>` returns only that category. The name is matched
+the same way records are grouped (see decision 2), so `electronics`, `Electronics` and
+`%20ELECTRONICS` all select Electronics. Without the parameter, or with it left blank, every
+category is returned.
+
+- The filter is applied before aggregation, so `summary` describes the selected category only:
+  `totalRecords` is that category's records and `excludedRecords` its zero-quantity ones. The
+  reconciliation `availableRecords + excludedRecords = totalRecords` still holds.
+- A category that does not exist, or that has no stock (Discontinued), returns `200` with an
+  empty `categories` list, as a filter that matches nothing normally does. It is not a `404`.
+- The full dataset is still read and verified from the upstream; filtering happens on the
+  cached, verified snapshot, so it never returns a partial dataset and costs nothing extra.
 
 **Differences from the suggested shape, all deliberate:**
 

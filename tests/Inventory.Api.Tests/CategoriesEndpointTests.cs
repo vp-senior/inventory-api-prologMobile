@@ -65,6 +65,58 @@ public class CategoriesEndpointTests(InventoryApiFactory factory) : IClassFixtur
         Assert.Equal(0, body.RootElement.GetProperty("categories").GetArrayLength());
     }
 
+    [Fact]
+    public async Task Returns_only_the_category_named_in_the_query_string()
+    {
+        var client = factory.CreateClientWithSource(() => Success(
+            new InventoryRecord(1001, "Printer", "Electronics", 10m, 2, At(15, 12, 30)),
+            new InventoryRecord(1002, "Old Printer", "electronics", 10m, 0, At(15, 12, 30)),
+            new InventoryRecord(2001, "Kettle", "Home & Kitchen", 20m, 1, At(14, 8, 0))));
+
+        var response = await client.GetAsync($"{Endpoint}?category=electronics");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var category = Assert.Single(body.RootElement.GetProperty("categories").EnumerateArray());
+        Assert.Equal("Electronics", category.GetProperty("category").GetString());
+        var summary = body.RootElement.GetProperty("summary");
+        Assert.Equal(2, summary.GetProperty("totalRecords").GetInt32());
+        Assert.Equal(1, summary.GetProperty("excludedRecords").GetInt32());
+        Assert.Equal(1, summary.GetProperty("categoryCount").GetInt32());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("?category=")]
+    public async Task Returns_every_category_when_the_query_string_names_none(string query)
+    {
+        var client = factory.CreateClientWithSource(() => Success(
+            new InventoryRecord(1001, "Printer", "Electronics", 10m, 2, At(15, 12, 30)),
+            new InventoryRecord(2001, "Kettle", "Home & Kitchen", 20m, 1, At(14, 8, 0))));
+
+        var response = await client.GetAsync(Endpoint + query);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(
+            ["Electronics", "Home & Kitchen"],
+            body.RootElement.GetProperty("categories").EnumerateArray().Select(c => c.GetProperty("category").GetString()));
+    }
+
+    [Fact]
+    public async Task Answers_an_unknown_category_with_an_empty_list_not_an_error()
+    {
+        var client = factory.CreateClientWithSource(() => Success(
+            new InventoryRecord(1001, "Printer", "Electronics", 10m, 2, At(15, 12, 30))));
+
+        var response = await client.GetAsync($"{Endpoint}?category=Garden");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(0, body.RootElement.GetProperty("categories").GetArrayLength());
+        Assert.Equal(0, body.RootElement.GetProperty("summary").GetProperty("totalRecords").GetInt32());
+    }
+
     [Theory]
     [InlineData(InventoryFailureKind.Unavailable, HttpStatusCode.ServiceUnavailable)]
     [InlineData(InventoryFailureKind.Timeout, HttpStatusCode.GatewayTimeout)]
