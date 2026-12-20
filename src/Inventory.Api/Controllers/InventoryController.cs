@@ -1,4 +1,5 @@
 using Inventory.Api.Contracts;
+using Inventory.Api.Diagnostics;
 using Inventory.Core;
 using Microsoft.AspNetCore.Mvc;
 
@@ -6,7 +7,10 @@ namespace Inventory.Api.Controllers;
 
 [ApiController]
 [Route("api/inventory")]
-public sealed class InventoryController(InventoryReportService reports, CategoryNormalizationService normalization) : ControllerBase
+public sealed class InventoryController(
+    InventoryReportService reports,
+    CategoryNormalizationService normalization,
+    ILogger<InventoryController> logger) : ControllerBase
 {
     /// <summary>
     /// Inventory aggregated by category: total value, available record count, most recently
@@ -26,10 +30,19 @@ public sealed class InventoryController(InventoryReportService reports, Category
     public async Task<IActionResult> GetCategories([FromQuery] string? category, CancellationToken cancellationToken)
     {
         var report = await reports.GetReportAsync(category, cancellationToken);
+        if (!report.IsSuccess)
+        {
+            return this.ToProblem(report.Failure, logger);
+        }
 
-        return report.IsSuccess
-            ? Ok(InventoryCategoriesResponse.From(report.Value))
-            : this.ToProblem(report.Failure);
+        var aggregation = report.Value.Aggregation;
+        Log.ReportServed(
+            logger,
+            string.IsNullOrWhiteSpace(category) ? "all categories" : category.Trim(),
+            aggregation.Categories.Count,
+            aggregation.TotalRecordCount,
+            report.Value.RetrievedAt);
+        return Ok(InventoryCategoriesResponse.From(report.Value));
     }
 
     /// <summary>
@@ -48,6 +61,6 @@ public sealed class InventoryController(InventoryReportService reports, Category
 
         return report.IsSuccess
             ? Ok(CategoryNormalizationResponse.From(report.Value))
-            : this.ToProblem(report.Failure);
+            : this.ToProblem(report.Failure, logger);
     }
 }

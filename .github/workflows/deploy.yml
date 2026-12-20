@@ -120,6 +120,21 @@ jobs:
       - name: Validate production
         run: bash .github/scripts/smoke-test.sh "$PRODUCTION_URL" production "${{ needs.build.outputs.version }}"
 
+      # Marks the release on the Application Insights charts, so a change in failures or latency can be
+      # lined up with the deployment that caused it. Not worth failing a good release over.
+      - name: Annotate release in Application Insights
+        continue-on-error: true
+        run: |
+          ai_id=$(az resource show --resource-group "$RESOURCE_GROUP" --name appi-inventory-demo \
+            --resource-type microsoft.insights/components --query id --output tsv)
+          properties=$(jq -cn --arg v "${{ needs.build.outputs.version }}" --arg c "$GITHUB_SHA" \
+            --arg u "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{ReleaseName: $v, Commit: $c, RunUrl: $u}')
+          body=$(jq -cn --arg id "$(cat /proc/sys/kernel/random/uuid)" --arg name "Release ${{ needs.build.outputs.version }}" \
+            --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg props "$properties" \
+            '{Id: $id, AnnotationName: $name, EventTime: $time, Category: "Deployment", Properties: $props}')
+          az rest --method put --url "https://management.azure.com${ai_id}/Annotations?api-version=2015-05-01" --body "$body"
+
       # The previous release is now in the staging slot, so swapping again is the rollback.
       - name: Roll back
         if: failure() && steps.swap.outcome == 'success'

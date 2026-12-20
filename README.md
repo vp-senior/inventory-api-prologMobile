@@ -71,7 +71,7 @@ is then cached for 5 minutes and later calls answer in milliseconds.
 dotnet test
 ```
 
-183 tests, about ten seconds. None of them use the network or need the API key.
+190 tests, about ten seconds. None of them use the network or need the API key.
 
 ## The endpoint
 
@@ -166,6 +166,7 @@ Example:
 GET /api/inventory/normalization   how raw category spellings map to canonical categories
 GET /api/deployment                which build is running, in which App Service slot
 GET /healthz                       liveness probe for App Service
+GET /healthz/ready                 readiness: a verified dataset is available (warms the cache)
 ```
 
 **`/api/inventory/normalization`** shows the evidence behind decision 2. For each canonical category
@@ -200,7 +201,10 @@ with the slot. After a swap, production reports the version staging reported bef
 setting the slot is `local`.
 
 **`/healthz`** answers `Healthy` without calling the upstream, so a slot isn't judged unhealthy for
-the upstream's outage.
+the upstream's outage. **`/healthz/ready`** answers `Healthy` only when a complete, verified dataset is
+available, reading the upstream if the cache is empty, and `503 Unhealthy` otherwise. App Service
+calls it while warming a slot up before a swap (`WEBSITE_SWAP_WARMUP_PING_PATH`), so the first request
+after a release is answered from the cache instead of waiting about 11 seconds.
 
 ## Hosting
 
@@ -208,8 +212,27 @@ the upstream's outage.
   distro sends requests, upstream HTTP calls (as dependencies), logs and exceptions to Application
   Insights. Each request is tagged with the build version (`application_Version`) and the slot
   (`customDimensions["deployment.slot"]`), and `/healthz` probes are filtered out. Without the setting, locally and in tests, nothing is sent.
+- **Logging.** `ILogger` output goes to the `traces` table with its structured fields in
+  `customDimensions`, the rendered message, scopes, and the trace and span ids of the request that
+  wrote it, so a log line opens the whole transaction. Besides the upstream paging logs, the service
+  logs its startup (version, commit, slot), each cache refresh (records, elapsed ms), each report
+  served (category, counts) and each failed request (path, status, failure kind). The host's messages
+  are source-generated (`Diagnostics/Log.cs`). For example:
+
+  ```kusto
+  traces
+  | where timestamp > ago(1h)
+  | project timestamp, severityLevel, message, operation_Id,
+            kind = tostring(customDimensions.FailureKind), elapsedMs = toint(customDimensions.ElapsedMs)
+  | order by timestamp desc
+  ```
+- **Monitoring.** An availability test calls production `/healthz` every 15 minutes from two
+  regions. Two alert rules watch for 5xx responses and for availability below 100%. Every release adds
+  a deployment annotation to the Application Insights charts.
 - **CORS.** Only origins listed under `Cors:AllowedOrigins` can read responses, and only with GET.
-  Development allows `http://localhost:3000` for the front end.
+  The only request headers allowed are the W3C and Application Insights trace-context headers
+  (`traceparent`, `tracestate`, `request-id`, `request-context`), so the browser front end's
+  telemetry joins the API's server-side trace. Development allows `http://localhost:3000`.
 - **Secrets.** On App Service, `InventoryApi__ApiKey` is a Key Vault reference resolved through the
   app's managed identity, so the key is in neither the repository nor the app settings.
 
@@ -222,9 +245,11 @@ the upstream's outage.
    checks that `/healthz` answers, that `/api/deployment` reports `staging` with the new version, and
    that `/api/inventory/categories` answers 200. That last check proves the Key Vault reference
    resolved and the upstream accepted the key.
-3. **Swap staging into production.** App Service warms the slot up on `/healthz` before it switches
-   traffic. The workflow then checks that production reports the new version. If that fails, it
-   swaps again, which puts the previous release back.
+3. **Swap staging into production.** The `production` environment requires an approval, so the swap
+   waits for a reviewer. App Service then warms the slot up on `/healthz/ready`, which fills the
+   cache, before it switches traffic. The workflow checks that production reports the new version;
+   if that fails, it swaps again, which puts the previous release back. Otherwise it adds a release
+   annotation to Application Insights.
 
 GitHub signs in to Azure with OIDC (federated credentials for the `staging` and `production`
 environments), so no Azure password is stored in GitHub. The non-secret IDs are repository

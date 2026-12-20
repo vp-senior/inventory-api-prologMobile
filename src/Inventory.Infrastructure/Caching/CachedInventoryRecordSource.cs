@@ -49,6 +49,7 @@ internal sealed class CachedInventoryRecordSource(
         // Return to the caller (which is holding the lock) before doing any work.
         await Task.Yield();
 
+        var started = timeProvider.GetTimestamp();
         try
         {
             using var timeout = new CancellationTokenSource(_options.SnapshotTimeout, timeProvider);
@@ -62,6 +63,24 @@ internal sealed class CachedInventoryRecordSource(
             {
                 logger.LogError("Collecting the inventory dataset did not finish within {Timeout}", _options.SnapshotTimeout);
                 return new InventoryFailure(InventoryFailureKind.Timeout, "The inventory data could not be collected from the inventory API in time.");
+            }
+
+            var elapsedMs = (long)timeProvider.GetElapsedTime(started).TotalMilliseconds;
+            if (result.IsSuccess)
+            {
+                logger.LogInformation(
+                    "Inventory snapshot refreshed from the upstream: {RecordCount} records in {ElapsedMs} ms, reused for {CacheDuration}",
+                    result.Value.Records.Count,
+                    elapsedMs,
+                    _options.CacheDuration);
+            }
+            else
+            {
+                logger.LogWarning(
+                    "Inventory snapshot refresh failed after {ElapsedMs} ms: {FailureKind}: {FailureMessage}",
+                    elapsedMs,
+                    result.Failure.Kind,
+                    result.Failure.Message);
             }
 
             if (result.IsSuccess && _options.CacheDuration > TimeSpan.Zero)

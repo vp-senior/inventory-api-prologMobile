@@ -1,4 +1,5 @@
 using System.Globalization;
+using Inventory.Api.Diagnostics;
 using Inventory.Core.Results;
 using Microsoft.AspNetCore.Mvc;
 
@@ -11,7 +12,7 @@ internal static class InventoryFailureExtensions
     /// This service sits in front of another API, so the gateway status codes say most precisely
     /// whose fault a failure is: none of these is the caller's, so none of them is a 4xx.
     /// </summary>
-    public static ObjectResult ToProblem(this ControllerBase controller, InventoryFailure failure)
+    public static ObjectResult ToProblem(this ControllerBase controller, InventoryFailure failure, ILogger logger)
     {
         var (status, title) = failure.Kind switch
         {
@@ -28,6 +29,8 @@ internal static class InventoryFailureExtensions
 
             _ => (StatusCodes.Status500InternalServerError, "Unexpected failure"),
         };
+
+        Log.RequestFailed(logger, controller.Request.Path, status, failure.Kind, failure.Message);
 
         if (failure.RetryAfter is { } retryAfter)
         {

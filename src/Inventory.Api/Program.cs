@@ -1,9 +1,13 @@
 using Azure.Monitor.OpenTelemetry.AspNetCore;
 using Inventory.Api.Deployment;
+using Inventory.Api.Diagnostics;
+using Inventory.Api.Health;
 using Inventory.Core;
 using Inventory.Core.Aggregation;
 using Inventory.Infrastructure;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using OpenTelemetry.Instrumentation.AspNetCore;
+using OpenTelemetry.Logs;
 using OpenTelemetry.Resources;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -41,6 +45,14 @@ if (!string.IsNullOrWhiteSpace(builder.Configuration["APPLICATIONINSIGHTS_CONNEC
                 new KeyValuePair<string, object>("deployment.environment", deployment.Environment),
             ]));
 
+    // ILogger output becomes the traces table. Scopes and the rendered message travel with each
+    // entry, next to the structured fields.
+    builder.Services.Configure<OpenTelemetryLoggerOptions>(options =>
+    {
+        options.IncludeScopes = true;
+        options.IncludeFormattedMessage = true;
+    });
+
     // App Service probes /healthz every minute; those requests would only bury the real ones.
     // The exporter doesn't copy resource attributes onto requests, so each request carries the slot
     // itself and shows up as customDimensions["deployment.slot"].
@@ -51,15 +63,25 @@ if (!string.IsNullOrWhiteSpace(builder.Configuration["APPLICATIONINSIGHTS_CONNEC
     });
 }
 
-// Liveness only: it does not call the upstream, so a slot is not judged unhealthy for someone else's outage.
-builder.Services.AddHealthChecks();
+// /healthz is liveness: it never calls the upstream, so a slot is not restarted for someone else's outage.
+// /healthz/ready is readiness: it needs a verified dataset, so it also warms the cache before a swap.
+builder.Services.AddHealthChecks()
+    .AddCheck<UpstreamSnapshotHealthCheck>(UpstreamSnapshotHealthCheck.Name, tags: [UpstreamSnapshotHealthCheck.ReadyTag]);
 
 // The browser front end is served from another origin. Only the origins listed in configuration
-// may read responses, and only with GET: this API has nothing else.
+// may read responses, and only with GET: this API has nothing else. The only request headers allowed
+// are the trace-context headers the browser's Application Insights SDK adds, which link a page's
+// calls to the server-side traces.
 var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
-builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy.WithOrigins(allowedOrigins).WithMethods("GET")));
+builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy
+    .WithOrigins(allowedOrigins)
+    .WithMethods("GET")
+    .WithHeaders("traceparent", "tracestate", "request-id", "request-context")));
 
 var app = builder.Build();
+
+app.Lifetime.ApplicationStarted.Register(() =>
+    Log.Started(app.Logger, deployment.Version, deployment.Commit, deployment.Slot, deployment.Environment));
 
 // Last line of defence. Expected failures are returned as values and mapped in the controller;
 // this only catches bugs, and answers with a problem response that carries no exception detail.
@@ -70,7 +92,14 @@ app.UseStatusCodePages();
 
 app.UseCors();
 
-app.MapHealthChecks("/healthz");
+app.MapHealthChecks("/healthz", new HealthCheckOptions
+{
+    Predicate = check => !check.Tags.Contains(UpstreamSnapshotHealthCheck.ReadyTag),
+});
+app.MapHealthChecks("/healthz/ready", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains(UpstreamSnapshotHealthCheck.ReadyTag),
+});
 app.MapControllers();
 
 app.Run();
